@@ -912,6 +912,8 @@ Treat the URL like a password. The requesting client gets the reply and may save
 Never enter secrets. To stop new requests, switch off MCP questions and save. If the key leaked,
 remove `codex-mcp.key` beside your PhoneBox config while questions are off. Turn MCP questions back
 on and **save** before clicking **Copy private MCP address**. Update the client with the new address.
+No restart is needed. PhoneBox checks the key again before showing the question and before returning
+the answer. If a card is already open, you can dismiss it. The old address won't receive the answer.
 Linux and macOS agents do not expose these routes.
 
 When Claude Code asks for permission (run a command, edit a file, use an MCP tool…), the phone shows the request —

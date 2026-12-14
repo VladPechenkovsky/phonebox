@@ -153,6 +153,55 @@ public sealed class PhoneQuestionTests : IDisposable
         Assert.Empty(_cards.Snapshot());
     }
 
+    private static byte[] CallBody(JsonElement args) => JsonSerializer.SerializeToUtf8Bytes(new
+    {
+        jsonrpc = "2.0", id = "call-1", method = "tools/call",
+        @params = new { name = "ask_on_phone", arguments = args }
+    });
+
+    private Uri RotateKey()
+    {
+        _cfg.Get().Claude.CodexQuestions = false;
+        File.Delete(Path.Combine(_dir, "codex-mcp.key"));
+        _cfg.Get().Claude.CodexQuestions = true;
+        return Copy(_cfg);
+    }
+
+    [Fact]
+    public async Task KeyRotationWhileReadingTheBodyPreventsTheCard()
+    {
+        _cfg.Get().Claude.CodexQuestions = true;
+        var req = Request(Copy(_cfg).Query);
+        var pipe = new System.IO.Pipelines.Pipe();
+        await using var body = pipe.Reader.AsStream();
+        req.Body = body;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        req.HttpContext.RequestAborted = timeout.Token;
+        var pending = PhoneQuestions.HandleAsync(req, 9876, _cfg, _cards);
+        Assert.False(pending.IsCompleted);
+        var current = RotateKey();
+        await pipe.Writer.WriteAsync(CallBody(Choice));
+        await pipe.Writer.CompleteAsync();
+
+        Assert.Equal(404, Status(await pending));
+        Assert.Empty(_cards.Snapshot());
+        Assert.IsAssignableFrom<IValueHttpResult>(await PhoneQuestions.HandleAsync(Request(current.Query), 9876, _cfg, _cards));
+    }
+
+    [Fact]
+    public async Task KeyRotationWhileTheCardIsOpenWithholdsTheAnswer()
+    {
+        _cfg.Get().Claude.CodexQuestions = true;
+        var req = Request(Copy(_cfg).Query);
+        req.Body = new MemoryStream(CallBody(Choice));
+        var pending = PhoneQuestions.HandleAsync(req, 9876, _cfg, _cards);
+        var card = Assert.Single(_cards.Snapshot());
+        RotateKey();
+        Assert.True(_cards.Decide(card.Id, "answer", "Б"));
+        Assert.Equal(404, Status(await pending));
+        Assert.Empty(_cards.Snapshot());
+    }
+
     [Theory]
     [InlineData(false, "Б")]
     [InlineData(true, "Свой ответ")]
@@ -161,11 +210,7 @@ public sealed class PhoneQuestionTests : IDisposable
         _cfg.Get().Claude.CodexQuestions = true;
         _cfg.Get().Claude.CodexTypedAnswers = typed;
         var req = Request(Copy(_cfg).Query);
-        req.Body = new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(new
-        {
-            jsonrpc = "2.0", id = "call-1", method = "tools/call",
-            @params = new { name = "ask_on_phone", arguments = typed ? Json("""{"question":"Name?"}""") : Choice }
-        }));
+        req.Body = new MemoryStream(CallBody(typed ? Json("""{"question":"Name?"}""") : Choice));
         var pending = PhoneQuestions.HandleAsync(req, 9876, _cfg, _cards);
         Assert.True(_cards.Decide(Assert.Single(_cards.Snapshot()).Id, "answer", answer));
         var response = JsonSerializer.SerializeToElement(Assert.IsAssignableFrom<IValueHttpResult>(await pending).Value);

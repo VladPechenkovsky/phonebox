@@ -90,9 +90,11 @@ internal static class PhoneQuestions
             return Results.StatusCode(403);
         if (ctx.Connection.LocalPort != port || ctx.Connection.RemoteIpAddress is not { } ip || !IPAddress.IsLoopback(ip)
             || request.Host.Host != "127.0.0.1" || (request.Host.Port ?? 80) != port
-            || !cfg.Get().Claude.CodexQuestions || request.Query["key"] is not { Count: 1 } supplied
-            || Key(cfg, create: false) is not { } key || !Lan.MatchesQuery(supplied[0], key))
+            || request.Query["key"] is not { Count: 1 } supplied)
             return Results.NotFound();
+        bool Authorized() => cfg.Get().Claude.CodexQuestions
+            && Key(cfg, create: false) is { } key && Lan.MatchesQuery(supplied[0], key);
+        if (!Authorized()) return Results.NotFound();
         if (!request.HasJsonContentType()) return Results.StatusCode(415);
         if (request.ContentLength > MaxBodyBytes) return Results.StatusCode(413);
         var ct = ctx.RequestAborted;
@@ -102,7 +104,10 @@ internal static class PhoneQuestions
         try
         {
             using var doc = JsonDocument.Parse(body.AsMemory(0, read), new JsonDocumentOptions { MaxDepth = 12 });
-            return await DispatchAsync(doc.RootElement, cfg, approvals, ct);
+            // The key can change while waiting for the request body or the phone's answer.
+            if (!Authorized()) return Results.NotFound();
+            var result = await DispatchAsync(doc.RootElement, cfg, approvals, ct);
+            return Authorized() ? result : Results.NotFound();
         }
         catch (JsonException) { return Error(null, -32700, "Parse error"); }
     }
