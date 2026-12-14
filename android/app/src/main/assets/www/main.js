@@ -699,7 +699,8 @@ export function toast(msg, kind = '', title = '', seconds = 2.6, onTap = null) {
     clearTimeout(toastTimer);
     t.className = 'toast ' + kind;
     toastInert(t);
-    t.replaceChildren(); // A hidden toast must not keep the last answer.
+    // Keep the text through the 250 ms fade. A replacement cancels this timer below.
+    toastTimer = setTimeout(() => t.replaceChildren(), 300);
   };
   t.onclick = onTap || (sticky ? dismiss : null);
   if (onTap || sticky) {
