@@ -207,6 +207,13 @@ Last updated: 2026-11-26 (PhoneBox 0.9.30).
   result or a failed tool) and keeps nothing else: no command, output, file content or prompt is stored, logged or
   sent. The phone gets only that state on the session's row. *Remove hook* takes the hooks out, and while they are not
   installed the agent drops anything sent to that address unread.
+- **MCP questions (Windows)** are off by default. Copying the private address creates a random key
+  beside the config and puts the address on the Windows clipboard, marked sensitive. Only give it to
+  trusted clients. Any local program with that address can submit a question and choices to the agent
+  over loopback and receive its own reply. A separate switch allows free text. PhoneBox shows the card
+  to the paired phone, keeps it in memory only while pending, and never logs or saves question or answer
+  text. The client may keep the URL and send answers to a model provider or save them in chat history.
+  No new external service is contacted by PhoneBox. Turn off MCP questions in Settings to stop requests.
 - **Answer Claude Code's questions** (off by default): with Settings › General › "Answer Claude Code's questions on
   the phone" on, a Claude Code question (the `AskUserQuestion` tool, through the permission hook) that has one question
   and one set of choices is shown with its choices as buttons. The phone gets the question, the choices and their

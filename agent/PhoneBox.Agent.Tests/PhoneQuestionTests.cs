@@ -1,0 +1,314 @@
+using System.Text.Json;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging.Abstractions;
+using PhoneBox.Agent;
+using Xunit;
+
+namespace PhoneBox.Agent.Tests;
+
+[Collection("Approval request expiry")] // Other approval tests also change the process-wide phone heartbeat.
+public sealed class PhoneQuestionTests : IDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "pb-questions-" + Guid.NewGuid().ToString("N"));
+    private readonly ConfigStore _cfg;
+    private readonly PushStore _push;
+    private readonly ApprovalStore _cards;
+    private readonly long _oldSeen;
+    private static JsonElement Json(string text) => JsonSerializer.Deserialize<JsonElement>(text);
+    private static readonly JsonElement Choice = Json("""{"question":"Which layout?","options":["A","Б"]}""");
+
+    public PhoneQuestionTests()
+    {
+        Directory.CreateDirectory(_dir);
+        var path = Path.Combine(_dir, "config.json");
+        File.WriteAllText(path, """{"claude":{"phoneApprovals":true,"timeoutSec":30}}""");
+        _cfg = new ConfigStore(path);
+        _push = new PushStore(NullLogger<PushStore>.Instance, Path.Combine(_dir, "push.json"));
+        _cards = new ApprovalStore(_push, NullLogger<ApprovalStore>.Instance);
+        _oldSeen = Interlocked.Exchange(ref ApprovalStore.PhoneLastSeen, long.MaxValue);
+    }
+
+    private Task<string?> Ask(JsonElement value, CancellationToken ct = default) =>
+        PhoneQuestions.AskAsync(value, _cfg, _cards, ct);
+
+    private static HttpRequest Request(string? query = null)
+    {
+        var ctx = new DefaultHttpContext();
+        ctx.Connection.LocalPort = 9876;
+        ctx.Connection.RemoteIpAddress = System.Net.IPAddress.Loopback;
+        ctx.Request.Method = "POST";
+        ctx.Request.Host = new HostString("127.0.0.1", 9876);
+        ctx.Request.ContentType = "application/json";
+        ctx.Request.QueryString = new QueryString(query);
+        ctx.Request.Body = new MemoryStream("""{"jsonrpc":"2.0","method":"tools/list","id":1}"""u8.ToArray());
+        return ctx.Request;
+    }
+
+    private static HttpRequest Settings()
+    {
+        var req = Request();
+        req.Headers["Sec-Fetch-Site"] = "same-origin";
+        req.Headers["Sec-Fetch-Mode"] = "cors";
+        req.Headers["Sec-Fetch-Dest"] = "empty";
+        req.Headers.Origin = $"http://{req.Host}";
+        return req;
+    }
+
+    private static int? Status(IResult result) => Assert.IsAssignableFrom<IStatusCodeHttpResult>(result).StatusCode;
+
+    private static Uri Copy(ConfigStore cfg)
+    {
+        string? address = null;
+        Assert.Equal(204, Status(PhoneQuestions.CopyAddress(Settings(), 9876, cfg, (value, sensitive) =>
+        {
+            Assert.True(sensitive);
+            address = value;
+        })));
+        return new Uri(Assert.IsType<string>(address));
+    }
+
+    [Fact]
+    public void OnlySavedOptInAndTheSettingsPageCanIssueAnAddress()
+    {
+        var c = _cfg.Get().Claude;
+        int? TryCopy(HttpRequest req) => Status(PhoneQuestions.CopyAddress(req, 9876, _cfg, (_, _) => Assert.Fail()));
+        Assert.Equal(404, TryCopy(Settings()));
+        c.CodexQuestions = true;
+        c.PhoneApprovals = false;
+        Assert.Equal(404, TryCopy(Settings()));
+        c.PhoneApprovals = true;
+        Assert.Equal(404, TryCopy(Request()));
+        var foreign = Settings();
+        foreign.Headers.Origin = "https://example.org";
+        Assert.Equal(404, TryCopy(foreign));
+        var phone = Settings();
+        phone.HttpContext.Connection.LocalPort++;
+        Assert.Equal(404, TryCopy(phone));
+        var path = Path.Combine(_dir, "codex-mcp.key");
+        Assert.False(File.Exists(path));
+        File.WriteAllText(path, "broken");
+        Assert.Equal(500, TryCopy(Settings()));
+        Assert.Equal("broken", File.ReadAllText(path));
+    }
+
+    [Fact]
+    public async Task KeyStaysLocalAndSurvivesRestartWithoutChangingTheConfig()
+    {
+        _cfg.Get().Claude.CodexQuestions = true;
+        var original = File.ReadAllText(_cfg.Path);
+        var address = Copy(_cfg);
+        Assert.Equal("http://127.0.0.1:9876/api/codex/mcp", address.GetLeftPart(UriPartial.Path));
+        Assert.Matches(@"^\?key=[a-zA-Z0-9_-]{43}$", address.Query);
+        Assert.Equal(original, File.ReadAllText(_cfg.Path));
+        var restart = new ConfigStore(_cfg.Path);
+        restart.Get().Claude.CodexQuestions = true;
+        Assert.Equal(address, Copy(restart));
+        Assert.DoesNotContain(address.Query[5..], JsonSerializer.Serialize(_cfg.Get()));
+        var panel = JsonSerializer.Serialize(_cfg.Get().ToPublic());
+        Assert.DoesNotContain(address.Query[5..], panel);
+        Assert.DoesNotContain("codexQuestions", panel, StringComparison.OrdinalIgnoreCase);
+        var other = Directory.CreateDirectory(Path.Combine(_dir, "other"));
+        var fresh = new ConfigStore(Path.Combine(other.FullName, "config.json"));
+        fresh.Get().Claude.PhoneApprovals = fresh.Get().Claude.CodexQuestions = true;
+        var otherKey = Copy(fresh).Query;
+        Assert.NotEqual(address.Query, otherKey);
+        foreach (var query in new[] { "", "?key=", otherKey, address.Query + "&" + address.Query[1..] })
+            Assert.Equal(404, Status(await PhoneQuestions.HandleAsync(Request(query), 9876, _cfg, _cards)));
+        Assert.IsAssignableFrom<IValueHttpResult>(await PhoneQuestions.HandleAsync(Request(address.Query), 9876, restart, _cards));
+        Assert.Empty(_cards.Snapshot());
+    }
+
+    [Theory]
+    [InlineData(false, "Б")]
+    [InlineData(true, "Свой ответ")]
+    public async Task McpCallReturnsJustTheAnswerToItsRequest(bool typed, string answer)
+    {
+        _cfg.Get().Claude.CodexQuestions = true;
+        _cfg.Get().Claude.CodexTypedAnswers = typed;
+        var req = Request(Copy(_cfg).Query);
+        req.Body = new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            jsonrpc = "2.0", id = "call-1", method = "tools/call",
+            @params = new { name = "ask_on_phone", arguments = typed ? Json("""{"question":"Name?"}""") : Choice }
+        }));
+        var pending = PhoneQuestions.HandleAsync(req, 9876, _cfg, _cards);
+        Assert.True(_cards.Decide(Assert.Single(_cards.Snapshot()).Id, "answer", answer));
+        var response = JsonSerializer.SerializeToElement(Assert.IsAssignableFrom<IValueHttpResult>(await pending).Value);
+        Assert.Equal("call-1", response.GetProperty("id").GetString());
+        var result = response.GetProperty("result");
+        Assert.False(result.GetProperty("isError").GetBoolean());
+        var text = Assert.Single(result.GetProperty("content").EnumerateArray()).GetProperty("text").GetString();
+        var reply = Assert.Single(Json(text!).EnumerateObject());
+        Assert.Equal("answer", reply.Name);
+        Assert.Equal(answer, reply.Value.GetString());
+    }
+
+    [Fact]
+    public async Task ExistingPhonePromptsDoNotEnableMcpOrFreeText()
+    {
+        var claude = _cfg.Get().Claude;
+        claude.AnswerQuestions = claude.TypedAnswers = true;
+        var result = await PhoneQuestions.HandleAsync(Request(), 9876, _cfg, _cards);
+        Assert.Equal(404, Assert.IsAssignableFrom<IStatusCodeHttpResult>(result).StatusCode);
+        Assert.False(claude.CodexTypedAnswers);
+        claude.CodexQuestions = true;
+        claude.PhoneApprovals = false;
+        Assert.Null(await Ask(Choice));
+        Assert.Empty(_cards.Snapshot());
+    }
+
+    [Fact]
+    public async Task OptInAndCardTypeAreEnforced()
+    {
+        Assert.Null(await Ask(Choice));
+        _cfg.Get().Claude.CodexQuestions = true;
+        var task = Ask(Choice);
+        var card = Assert.Single(_cards.Snapshot());
+        Assert.Equal("question", card.Kind);
+        Assert.Equal("Local MCP", card.Source);
+        Assert.Equal("Question only", card.Project);
+        Assert.True(card.Reply);
+        Assert.False(card.Always);
+        Assert.False(card.Custom);
+        Assert.False(_cards.Decide(card.Id, "answer", "other"));
+        Assert.False(_cards.Decide(card.Id, "allow"));
+        Assert.False(_cards.Decide(card.Id, "deny"));
+        Assert.True(_cards.Decide(card.Id, "answer", "Б"));
+        Assert.Equal("Б", await task);
+        Assert.False(_cards.Decide(card.Id, "answer", "A"));
+        Assert.Empty(_cards.Snapshot());
+    }
+
+    [Fact]
+    public async Task OnlyOneClientCanAskAndCancellationReleasesTheSlot()
+    {
+        _cfg.Get().Claude.CodexQuestions = true;
+        using var cts = new CancellationTokenSource();
+        var first = Ask(Choice, cts.Token);
+        var id = Assert.Single(_cards.Snapshot()).Id;
+        Assert.Null(await Ask(Choice));
+        Assert.Equal(id, Assert.Single(_cards.Snapshot()).Id);
+        Assert.False(first.IsCompleted);
+        cts.Cancel();
+        Assert.Null(await first);
+        Assert.False(_cards.Decide(id, "answer", "Б"));
+        var next = Ask(Choice);
+        var other = Assert.Single(_cards.Snapshot()).Id;
+        Assert.NotEqual(id, other);
+        Assert.True(_cards.Decide(other, "answer", "A"));
+        Assert.Equal("A", await next);
+        Assert.Empty(_cards.Snapshot());
+    }
+
+    [Fact]
+    public async Task TypedAnswerNeedsBothSwitchesEvenWhenAlreadyDisplayed()
+    {
+        var c = _cfg.Get().Claude;
+        var open = Json("""{"question":"Name?"}""");
+        c.CodexQuestions = true;
+        Assert.Null(await Ask(open));
+        c.CodexTypedAnswers = true;
+        var first = Ask(open);
+        Assert.True(_cards.Decide(Assert.Single(_cards.Snapshot()).Id, "answer", "  Привет! "));
+        Assert.Equal("Привет!", await first);
+        var second = Ask(Choice);
+        c.CodexTypedAnswers = false;
+        Assert.True(_cards.Decide(Assert.Single(_cards.Snapshot()).Id, "answer", "custom"));
+        Assert.Null(await second);
+        var third = Ask(Choice);
+        c.CodexQuestions = false;
+        Assert.True(_cards.Decide(Assert.Single(_cards.Snapshot()).Id, "answer", "A"));
+        Assert.Null(await third);
+    }
+
+    [Fact]
+    public async Task NoImplicitAnswers()
+    {
+        _cfg.Get().Claude.CodexQuestions = true;
+        var t = Ask(Choice);
+        Assert.True(_cards.Decide(Assert.Single(_cards.Snapshot()).Id, "skip"));
+        Assert.Null(await t);
+        Interlocked.Exchange(ref ApprovalStore.PhoneLastSeen, 0);
+        Assert.Null(await Ask(Choice));
+        Assert.Empty(_cards.Snapshot());
+    }
+
+    [Theory]
+    [InlineData("""{"question":"Which?","options":[" A ","a"]}""")]
+    [InlineData("""{"question":"Which?","options":["x"],"multiSelect":true}""")]
+    [InlineData("""{"question":"Which?","question":"Other?","options":["x"]}""")]
+    [InlineData("""{"question":"Which?","options":["x"],"cmd":"unused"}""")]
+    [InlineData("""{"question":"Which?","options":["x"],"isSecret":true}""")]
+    [InlineData("""{"question":" ","options":["x"]}""")]
+    [InlineData("""{"question":"What?","options":[]}""")]
+    [InlineData("""{"question":"What?","options":["1","2","3","4","5","6","7"]}""")]
+    [InlineData("""{"question":"What?","options":[1]}""")]
+    public async Task InvalidInputDoesNotCreateACard(string payload)
+    {
+        _cfg.Get().Claude.CodexQuestions = true;
+        Assert.Null(await Ask(Json(payload)));
+        Assert.Empty(_cards.Snapshot());
+    }
+
+    [Fact]
+    public async Task RejectsPhonePortsRemoteHostsAndBrowsersEvenWithTheKey()
+    {
+        _cfg.Get().Claude.CodexQuestions = true;
+        var key = Copy(_cfg).Query;
+        foreach (var path in new[] { PhoneQuestions.Endpoint, PhoneQuestions.Endpoint + "/copy" })
+        {
+            Assert.False(Lan.AllowedOverLan(path));
+            Assert.False(UsbLink.Allowed("POST", path));
+        }
+        foreach (Action<HttpRequest> change in new Action<HttpRequest>[] {
+            r => r.HttpContext.Connection.LocalPort++,
+            r => r.HttpContext.Connection.RemoteIpAddress = System.Net.IPAddress.Parse("192.0.2.1"),
+            r => r.Host = new HostString("example.org", 9876),
+            r => r.Host = new HostString("127.0.0.1", 9875) })
+        {
+            var req = Request(key);
+            change(req);
+            Assert.Equal(404, Status(await PhoneQuestions.HandleAsync(req, 9876, _cfg, _cards)));
+        }
+        var browser = Request(key);
+        browser.Headers.Origin = "http://127.0.0.1:9876";
+        Assert.Equal(403, Status(await PhoneQuestions.HandleAsync(browser, 9876, _cfg, _cards)));
+        browser.Headers.Remove("Origin");
+        browser.Headers["Sec-Fetch-Site"] = "same-origin";
+        Assert.Equal(403, Status(await PhoneQuestions.HandleAsync(browser, 9876, _cfg, _cards)));
+        Assert.Empty(_cards.Snapshot());
+    }
+
+    [Fact]
+    public async Task SixSingleChoicesRespectTheTimeoutCapAndNoPhoneAsksInChat()
+    {
+        _cfg.Get().Claude.CodexQuestions = true;
+        _cfg.Get().Claude.TimeoutSec = 120;
+        var args = Json("""{"question":"Which?","options":["1","2","3","4","5","6"]}""");
+        var active = Ask(args);
+        var card = Assert.Single(_cards.Snapshot());
+        Assert.Equal(50_000, card.ExpiresAt - card.CreatedAt);
+        Assert.False(_cards.Decide(card.Id, "answer", "1,2"));
+        Assert.True(_cards.Decide(card.Id, "answer", "6"));
+        Assert.Equal("6", await active);
+
+        Interlocked.Exchange(ref ApprovalStore.PhoneLastSeen, 0);
+        var req = Request(Copy(_cfg).Query);
+        req.Body = new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            jsonrpc = "2.0", id = 1, method = "tools/call", @params = new { name = "ask_on_phone", arguments = args }
+        }));
+        var result = await PhoneQuestions.HandleAsync(req, 9876, _cfg, _cards);
+        var reply = JsonSerializer.SerializeToElement(Assert.IsAssignableFrom<IValueHttpResult>(result).Value).GetProperty("result");
+        Assert.True(reply.GetProperty("isError").GetBoolean());
+        Assert.Contains("Please ask in the chat", reply.GetProperty("content")[0].GetProperty("text").GetString());
+        Assert.Empty(_cards.Snapshot());
+    }
+
+    public void Dispose()
+    {
+        Interlocked.Exchange(ref ApprovalStore.PhoneLastSeen, _oldSeen);
+        _push.Dispose();
+        Directory.Delete(_dir, true);
+    }
+}

@@ -1,0 +1,201 @@
+using System.Net;
+using System.Text.Json;
+
+namespace PhoneBox.Agent;
+
+/// <summary>
+/// A stateless, JSON-only Streamable HTTP MCP endpoint on the settings port. Its only tool asks
+/// a question. It never receives Codex's session stream, supplies a permission decision or starts a process.
+/// </summary>
+internal static class PhoneQuestions
+{
+    internal const string Endpoint = "/api/codex/mcp";
+    private const string Name = "ask_on_phone";
+    private const string Fallback = "No phone answer. Please ask in the chat. Do not infer consent.";
+    private const int MaxBodyBytes = 16 * 1024;
+    private static readonly SemaphoreSlim Slot = new(1, 1);
+
+    // Store a separate installation key next to the private config. Never include it in settings JSON,
+    // backups of the config, phone data or route names. Only an explicit setup action provisions a key.
+    private static string? Key(ConfigStore cfg, bool create)
+    {
+        var path = Path.Combine(Path.GetDirectoryName(cfg.Path)!, "codex-mcp.key");
+        try
+        {
+            if (create && !File.Exists(path))
+            {
+                using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                stream.Write(System.Text.Encoding.ASCII.GetBytes(ConfigStore.NewToken()));
+            }
+            if (new FileInfo(path) is not { Exists: true, Length: 43 }) return null;
+            var key = File.ReadAllText(path);
+            return key.Length == 43 && key.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_') ? key : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    internal static bool FromSettings(HttpRequest request, int port) =>
+        SettingsSecrets.IsSettingsPage(request.HttpContext.Connection.LocalPort == port, request.Headers)
+        && request.Headers.Origin == $"http://{request.Host}";
+
+    internal static IResult CopyAddress(HttpRequest request, int port, ConfigStore cfg, Action<string, bool> copy)
+    {
+        if (!FromSettings(request, port) || cfg.Get().Claude is not { PhoneApprovals: true, CodexQuestions: true })
+            return Results.NotFound();
+        if (Key(cfg, create: true) is not { } key) return Results.StatusCode(500);
+        try
+        {
+            // Windows' sensitive clipboard formats also keep this out of PhoneBox clipboard history.
+            copy($"http://127.0.0.1:{port}{Endpoint}?key={key}", true);
+            return Results.NoContent();
+        }
+        catch (Exception ex) when (ex is TimeoutException or InvalidOperationException)
+        {
+            return Results.StatusCode(500);
+        }
+    }
+
+    private static object Tool(bool typed) => new
+    {
+        name = Name,
+        description = "Ask the user one short clarification on their paired PhoneBox instead of a chat question. "
+            + "Use the user's language. Never send secrets, request authorization, or use this for permission prompts. "
+            + (typed ? "They can also type a reply. " : "Give 1 to 6 distinct options. ")
+            + "If unanswered, ask in chat. Do not repeat the same question on both surfaces.",
+        inputSchema = new
+        {
+            type = "object",
+            properties = new
+            {
+                question = new { type = "string", minLength = 1, maxLength = 500, description = "One plain-text question." },
+                options = new
+                {
+                    type = "array", minItems = 1, maxItems = 6, uniqueItems = true,
+                    items = new { type = "string", minLength = 1, maxLength = 100 }
+                },
+                topic = new { type = "string", minLength = 1, maxLength = 60, description = "Optional short task label, no paths." }
+            },
+            required = typed ? new[] { "question" } : new[] { "question", "options" },
+            additionalProperties = false
+        }
+    };
+
+    internal static async Task<IResult> HandleAsync(HttpRequest request, int port, ConfigStore cfg, ApprovalStore approvals)
+    {
+        var ctx = request.HttpContext;
+        // The settings port is the only listener for MCP. Browser requests are never MCP calls.
+        if (request.Headers.ContainsKey("Origin") || request.Headers.ContainsKey("Sec-Fetch-Site"))
+            return Results.StatusCode(403);
+        if (ctx.Connection.LocalPort != port || ctx.Connection.RemoteIpAddress is not { } ip || !IPAddress.IsLoopback(ip)
+            || request.Host.Host != "127.0.0.1" || (request.Host.Port ?? 80) != port
+            || !cfg.Get().Claude.CodexQuestions || request.Query["key"] is not { Count: 1 } supplied
+            || Key(cfg, create: false) is not { } key || !Lan.MatchesQuery(supplied[0], key))
+            return Results.NotFound();
+        if (!request.HasJsonContentType()) return Results.StatusCode(415);
+        if (request.ContentLength > MaxBodyBytes) return Results.StatusCode(413);
+        var ct = ctx.RequestAborted;
+        var body = new byte[MaxBodyBytes + 1];
+        var read = await request.Body.ReadAtLeastAsync(body, body.Length, throwOnEndOfStream: false, cancellationToken: ct);
+        if (read > MaxBodyBytes) return Results.StatusCode(413);
+        try
+        {
+            using var doc = JsonDocument.Parse(body.AsMemory(0, read), new JsonDocumentOptions { MaxDepth = 12 });
+            return await DispatchAsync(doc.RootElement, cfg, approvals, ct);
+        }
+        catch (JsonException) { return Error(null, -32700, "Parse error"); }
+    }
+
+    private static IResult Error(object? id, int code, string message) =>
+        Results.Json(new { jsonrpc = "2.0", id, error = new { code, message } });
+
+    private static string? Field(JsonElement obj, string name) =>
+        obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(name, out var value)
+            && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+    private static async Task<IResult> DispatchAsync(JsonElement msg, ConfigStore cfg, ApprovalStore approvals, CancellationToken ct)
+    {
+        if (Field(msg, "jsonrpc") != "2.0" || Field(msg, "method") is not { } method)
+            return Error(null, -32600, "Invalid Request");
+        if (!msg.TryGetProperty("id", out var rawId))
+            return method.StartsWith("notifications/", StringComparison.Ordinal)
+                ? Results.StatusCode(202) : Error(null, -32600, "Missing request id");
+        if (rawId.ValueKind is not (JsonValueKind.String or JsonValueKind.Number))
+            return Error(null, -32600, "Invalid request id");
+        var id = rawId.Clone();
+        IResult Ok(object result) => Results.Json(new { jsonrpc = "2.0", id, result });
+        IResult Text(string text, bool isError) => Ok(new { content = new[] { new { type = "text", text } }, isError });
+        msg.TryGetProperty("params", out var p);
+        switch (method)
+        {
+            case "initialize":
+                var version = Field(p, "protocolVersion");
+                return Ok(new
+                {
+                    protocolVersion = version is "2025-03-26" or "2025-06-18" ? version : "2025-11-25",
+                    capabilities = new { tools = new { } },
+                    serverInfo = new { name = "phonebox-questions", version = "1.0.0" },
+                    instructions = "Prefer ask_on_phone for ordinary user questions. Keep approvals and sensitive requests in the host."
+                });
+            case "ping": return Ok(new { });
+            // Some Codex clients probe for resources even on a tools-only server.
+            case "resources/list": return Ok(new { resources = Array.Empty<object>() });
+            case "resources/templates/list": return Ok(new { resourceTemplates = Array.Empty<object>() });
+            case "tools/list": return Ok(new { tools = new[] { Tool(cfg.Get().Claude.CodexTypedAnswers) } });
+            case "tools/call":
+                if (Field(p, "name") != Name) return Error(id, -32602, "Unknown tool");
+                if (!p.TryGetProperty("arguments", out var args))
+                    return Error(id, -32602, "Missing arguments");
+                var reply = await AskAsync(args, cfg, approvals, ct);
+                return reply is null ? Text(Fallback, true) : Text(JsonSerializer.Serialize(new { answer = reply }), false);
+            default: return Error(id, -32601, "Method not found");
+        }
+    }
+
+    private static bool Valid(string? s, int max) => !string.IsNullOrWhiteSpace(s) && s.Length <= max
+        && !s.Any(char.IsControl) && !s.Any(c => c is >= '\u202A' and <= '\u202E' or >= '\u2066' and <= '\u2069');
+
+    internal static async Task<string?> AskAsync(JsonElement args, ConfigStore cfg, ApprovalStore approvals, CancellationToken ct)
+    {
+        var settings = cfg.Get().Claude;
+        if (!settings.CodexQuestions || !settings.PhoneApprovals || (settings.OnlyWhenAway && Idle.Seconds() < 60)
+            || args.ValueKind != JsonValueKind.Object || !ApprovalStore.PhoneConnected || ct.IsCancellationRequested)
+            return null;
+
+        var fields = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var f in args.EnumerateObject())
+            if (f.Name is not ("question" or "options" or "topic") || !fields.Add(f.Name)) return null;
+        var question = Field(args, "question");
+        var topic = Field(args, "topic");
+        if (!Valid(question, 500) || (fields.Contains("topic") && !Valid(topic, 60))) return null;
+
+        var options = new List<ApprovalOption>();
+        var typed = settings.CodexTypedAnswers;
+        if (args.TryGetProperty("options", out var list))
+        {
+            if (list.ValueKind != JsonValueKind.Array || list.GetArrayLength() is < 1 or > 6) return null;
+            foreach (var item in list.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.String || item.GetString() is not { } label || !Valid(label, 100)) return null;
+                label = label.Trim();
+                if (options.Any(o => o.Value.Equals(label, StringComparison.OrdinalIgnoreCase))) return null;
+                options.Add(new(label, label, null));
+            }
+        }
+        if ((!typed && options.Count == 0) || !Slot.Wait(0)) return null;
+
+        try
+        {
+            // RPC ids can repeat. Use a new card id and keep user text out of the logged fields.
+            var now = approvals.AgentNow();
+            var id = ApprovalStore.NewId();
+            var card = new Approval(id, "Local MCP", id, "Question only", "", Name, question!, topic,
+                now, now + 1000L * Math.Clamp(settings.TimeoutSec, 10, 50), Kind: "question",
+                Options: options.ToArray(), Custom: typed, Reply: true);
+            var answer = await approvals.AskAsync(card, ct);
+            var live = cfg.Get().Claude;
+            if (ct.IsCancellationRequested || !live.CodexQuestions || !live.PhoneApprovals || answer is null) return null;
+            return options.Any(o => o.Value == answer) || (typed && live.CodexTypedAnswers) ? answer : null;
+        }
+        finally { Slot.Release(); }
+    }
+}

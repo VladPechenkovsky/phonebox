@@ -886,6 +886,31 @@ Codex session and trust the PhoneBox hook from `/hooks` (CLI) or **Settings › 
 release with `PermissionRequest` command hooks (tested with Codex 0.170.0; on older builds that gate hooks behind a
 feature flag, enable `codex_hooks = true` under `[features]` in `~/.codex/config.toml`).
 
+**Questions via MCP (Windows only, tested with Codex CLI 0.177.4).** This optional tool lets a local
+MCP client ask one question on the paired phone. It works independently of the Codex permission hook.
+
+1. In the same settings, turn on **Ask on the phone** and **Allow local apps to ask questions via
+   ask_on_phone**. To allow answers outside the choices, also enable typed replies. Save your settings.
+2. Click **Copy private MCP address**. The address includes a key unique to this installation. Paste it
+   only into a trusted client's Streamable HTTP server URL field. For Codex, add the following to your
+   user config TOML if you do not already have a server named `phonebox`. Replace the placeholder with
+   the full copied address and start a new session.
+
+   ```toml
+   [mcp_servers.phonebox]
+   url = "<paste the private address here>"
+   ```
+
+3. Try “Use ask_on_phone to ask whether I prefer a grid or a list.” The **Local MCP** card is a
+   question only. Choose one of up to six answers or type a reply if enabled. Existing chat questions
+   stay in chat. The tool cannot grant permissions. On skip, timeout (at most 50 seconds), another
+   pending MCP question or no connected phone, the client is asked to continue in chat.
+
+Treat the URL like a password. The requesting client gets the reply and may save or forward it.
+Never enter secrets. To stop new requests, switch off MCP questions and save. To replace a leaked key,
+disable questions, remove `codex-mcp.key` beside your PhoneBox config, re-enable the setting and copy
+a new address. Update the client too. Linux and macOS agents do not expose these routes.
+
 When Claude Code asks for permission (run a command, edit a file, use an MCP tool…), the phone shows the request —
 project, tool and the command or file — with **Allow** and **Deny**. Turn it on in **Settings › General › Claude Code
 permission prompts** and press *Install hook*: PhoneBox adds a `PermissionRequest` hook to `~/.claude/settings.json`
