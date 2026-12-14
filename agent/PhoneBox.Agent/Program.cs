@@ -1561,8 +1561,9 @@ app.MapPost(CodexHook.Endpoint, async (HttpRequest req, ConfigStore cfg, Approva
 app.MapGet("/api/codex/hook", () => Results.Json(new { installed = CodexHook.Installed(), path = CodexHook.HooksPath }));
 #if WINDOWS
 // Only the desktop client creates a question. The phone answers via the existing card API.
+var phoneQuestions = new PhoneQuestions(TimeProvider.System);
 app.MapPost(PhoneQuestions.Endpoint, (HttpRequest req, ConfigStore cfg, ApprovalStore approvals) =>
-    PhoneQuestions.HandleAsync(req, Port, cfg, approvals));
+    phoneQuestions.HandleAsync(req, Port, cfg, approvals));
 app.MapPost(PhoneQuestions.Endpoint + "/copy", (HttpRequest req, ConfigStore cfg) =>
     PhoneQuestions.CopyAddress(req, Port, cfg, PhoneBox.Agent.Clipboard.SetText));
 #endif

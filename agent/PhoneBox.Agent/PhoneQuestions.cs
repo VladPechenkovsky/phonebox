@@ -4,16 +4,41 @@ using System.Text.Json;
 namespace PhoneBox.Agent;
 
 /// <summary>
-/// A stateless, JSON-only Streamable HTTP MCP endpoint on the settings port. Its only tool asks
+/// A JSON-only Streamable HTTP MCP endpoint on the settings port. Its only tool asks
 /// a question. It never receives Codex's session stream, supplies a permission decision or starts a process.
 /// </summary>
-internal static class PhoneQuestions
+internal sealed class PhoneQuestions(TimeProvider clock)
 {
     internal const string Endpoint = "/api/codex/mcp";
     private const string Name = "ask_on_phone";
     private const string Fallback = "No phone answer. Please ask in the chat. Do not infer consent.";
     private const int MaxBodyBytes = 16 * 1024;
-    private static readonly SemaphoreSlim Slot = new(1, 1);
+    private readonly SemaphoreSlim _slot = new(1, 1);
+    private long? _unansweredAt;
+
+    // Publish only a complete key. A failed write must not block the next Copy or replace another caller's key.
+    private static void CreateKey(string path)
+    {
+        var temp = path + "." + Path.GetRandomFileName();
+        var stream = AppPaths.CreateNewPrivate(temp);
+        try
+        {
+            using (stream)
+            {
+                // Some volumes ignore the requested ACL. Never write a key there.
+                if (OperatingSystem.IsWindows() && !stream.GetAccessControl().AreAccessRulesProtected)
+                    throw new UnauthorizedAccessException();
+                stream.Write(System.Text.Encoding.ASCII.GetBytes(ConfigStore.NewToken()));
+                stream.Flush(flushToDisk: true);
+            }
+            File.Move(temp, path, overwrite: false);
+        }
+        catch
+        {
+            File.Delete(temp);
+            throw;
+        }
+    }
 
     // Store a separate installation key next to the private config. Never include it in settings JSON,
     // backups of the config, phone data or route names. Only an explicit setup action provisions a key.
@@ -22,13 +47,7 @@ internal static class PhoneQuestions
         var path = Path.Combine(Path.GetDirectoryName(cfg.Path)!, "codex-mcp.key");
         try
         {
-            if (create && !File.Exists(path))
-            {
-                using var stream = AppPaths.CreateNewPrivate(path);
-                // Some volumes ignore the requested ACL. Never write a key there.
-                if (OperatingSystem.IsWindows() && !stream.GetAccessControl().AreAccessRulesProtected) return null;
-                stream.Write(System.Text.Encoding.ASCII.GetBytes(ConfigStore.NewToken()));
-            }
+            if (create && !File.Exists(path)) CreateKey(path);
             if (new FileInfo(path) is not { Exists: true, Length: 43 }) return null;
             var key = File.ReadAllText(path);
             return key.Length == 43 && key.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_') ? key : null;
@@ -82,18 +101,20 @@ internal static class PhoneQuestions
         }
     };
 
-    internal static async Task<IResult> HandleAsync(HttpRequest request, int port, ConfigStore cfg, ApprovalStore approvals)
+    internal async Task<IResult> HandleAsync(HttpRequest request, int port, ConfigStore cfg, ApprovalStore approvals)
     {
         var ctx = request.HttpContext;
         // The settings port is the only listener for MCP. Browser requests are never MCP calls.
         if (request.Headers.ContainsKey("Origin") || request.Headers.ContainsKey("Sec-Fetch-Site"))
             return Results.StatusCode(403);
         if (ctx.Connection.LocalPort != port || ctx.Connection.RemoteIpAddress is not { } ip || !IPAddress.IsLoopback(ip)
-            || request.Host.Host != "127.0.0.1" || (request.Host.Port ?? 80) != port
-            || request.Query["key"] is not { Count: 1 } supplied)
+            || request.Host.Host != "127.0.0.1" || (request.Host.Port ?? 80) != port)
             return Results.NotFound();
-        bool Authorized() => cfg.Get().Claude.CodexQuestions
-            && Key(cfg, create: false) is { } key && Lan.MatchesQuery(supplied[0], key);
+        var auth = request.Headers.Authorization;
+        var query = request.Query["key"];
+        if (auth.Count + query.Count != 1) return Results.NotFound();
+        bool Authorized() => cfg.Get().Claude.CodexQuestions && Key(cfg, create: false) is { } key
+            && (auth.Count == 1 ? Lan.Matches(auth[0], key) : Lan.MatchesQuery(query[0], key));
         if (!Authorized()) return Results.NotFound();
         if (!request.HasJsonContentType()) return Results.StatusCode(415);
         if (request.ContentLength > MaxBodyBytes) return Results.StatusCode(413);
@@ -119,7 +140,7 @@ internal static class PhoneQuestions
         obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(name, out var value)
             && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
-    private static async Task<IResult> DispatchAsync(JsonElement msg, ConfigStore cfg, ApprovalStore approvals, CancellationToken ct)
+    private async Task<IResult> DispatchAsync(JsonElement msg, ConfigStore cfg, ApprovalStore approvals, CancellationToken ct)
     {
         if (Field(msg, "jsonrpc") != "2.0" || Field(msg, "method") is not { } method)
             return Error(null, -32600, "Invalid Request");
@@ -159,9 +180,10 @@ internal static class PhoneQuestions
     }
 
     private static bool Valid(string? s, int max) => !string.IsNullOrWhiteSpace(s) && s.Length <= max
-        && !s.Any(char.IsControl) && !s.Any(c => c is >= '\u202A' and <= '\u202E' or >= '\u2066' and <= '\u2069');
+        && !s.Any(c => char.IsControl(c) || c is '\u061C' or '\u200B' or '\u200E' or '\u200F'
+            or >= '\u202A' and <= '\u202E' or >= '\u2066' and <= '\u2069');
 
-    internal static async Task<string?> AskAsync(JsonElement args, ConfigStore cfg, ApprovalStore approvals, CancellationToken ct)
+    internal async Task<string?> AskAsync(JsonElement args, ConfigStore cfg, ApprovalStore approvals, CancellationToken ct)
     {
         var settings = cfg.Get().Claude;
         if (!settings.CodexQuestions || !settings.PhoneApprovals || (settings.OnlyWhenAway && Idle.Seconds() < 60)
@@ -188,10 +210,12 @@ internal static class PhoneQuestions
                 options.Add(new(value, label, null));
             }
         }
-        if ((!typed && options.Count == 0) || !Slot.Wait(0)) return null;
+        if ((!typed && options.Count == 0) || !_slot.Wait(0)) return null;
 
         try
         {
+            // A looping client must not immediately buzz the phone again after Done or a timeout.
+            if (_unansweredAt is { } last && clock.GetElapsedTime(last) < TimeSpan.FromSeconds(10)) return null;
             // RPC ids can repeat. Use a new card id and keep user text out of the logged fields.
             var now = approvals.AgentNow();
             var id = ApprovalStore.NewId();
@@ -199,10 +223,11 @@ internal static class PhoneQuestions
                 now, now + 1000L * Math.Clamp(settings.TimeoutSec, 10, 50), Kind: "question",
                 Options: options.ToArray(), Custom: typed, Reply: true);
             var answer = await approvals.AskAsync(card, ct);
+            if (answer is null && !ct.IsCancellationRequested) _unansweredAt = clock.GetTimestamp();
             var live = cfg.Get().Claude;
             if (ct.IsCancellationRequested || !live.CodexQuestions || !live.PhoneApprovals || answer is null) return null;
             return options.Any(o => o.Value == answer) || (typed && live.CodexTypedAnswers) ? answer : null;
         }
-        finally { Slot.Release(); }
+        finally { _slot.Release(); }
     }
 }

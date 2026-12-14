@@ -11,6 +11,15 @@ namespace PhoneBox.Agent.Tests;
 [Collection("Approval request expiry")] // Other approval tests also change the process-wide phone heartbeat.
 public sealed class PhoneQuestionTests : IDisposable
 {
+    private sealed class Clock : TimeProvider
+    {
+        public long Milliseconds;
+        public override long TimestampFrequency => 1000;
+        public override long GetTimestamp() => Milliseconds;
+    }
+
+    private readonly Clock _clock = new();
+    private readonly PhoneQuestions _questions;
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "pb-questions-" + Guid.NewGuid().ToString("N"));
     private readonly ConfigStore _cfg;
     private readonly PushStore _push;
@@ -21,6 +30,7 @@ public sealed class PhoneQuestionTests : IDisposable
 
     public PhoneQuestionTests()
     {
+        _questions = new PhoneQuestions(_clock);
         Directory.CreateDirectory(_dir);
         var path = Path.Combine(_dir, "config.json");
         File.WriteAllText(path, """{"claude":{"phoneApprovals":true,"timeoutSec":30}}""");
@@ -31,7 +41,9 @@ public sealed class PhoneQuestionTests : IDisposable
     }
 
     private Task<string?> Ask(JsonElement value, CancellationToken ct = default) =>
-        PhoneQuestions.AskAsync(value, _cfg, _cards, ct);
+        _questions.AskAsync(value, _cfg, _cards, ct);
+
+    private Task<IResult> Send(HttpRequest req) => _questions.HandleAsync(req, 9876, _cfg, _cards);
 
     private static HttpRequest Request(string? query = null)
     {
@@ -94,6 +106,20 @@ public sealed class PhoneQuestionTests : IDisposable
     }
 
     [Fact]
+    public void FailedKeyPublicationLeavesNoPartialFileAndCopyCanRetry()
+    {
+        _cfg.Get().Claude.CodexQuestions = true;
+        var path = Path.Combine(_dir, "codex-mcp.key");
+        Directory.CreateDirectory(path); // Block the final rename after the private file was written.
+        Assert.Equal(500, Status(PhoneQuestions.CopyAddress(Settings(), 9876, _cfg, (_, _) => Assert.Fail())));
+        Assert.Empty(Directory.EnumerateFiles(_dir, "codex-mcp.key*"));
+        Directory.Delete(path);
+        var address = Copy(_cfg);
+        Assert.Equal(address.Query[5..], File.ReadAllText(path));
+        Assert.Single(Directory.EnumerateFiles(_dir, "codex-mcp.key*"));
+    }
+
+    [Fact]
     public void NewKeyIsPrivateEvenInASharedConfigDirectory()
     {
         if (OperatingSystem.IsWindows())
@@ -148,8 +174,8 @@ public sealed class PhoneQuestionTests : IDisposable
         var otherKey = Copy(fresh).Query;
         Assert.NotEqual(address.Query, otherKey);
         foreach (var query in new[] { "", "?key=", otherKey, address.Query + "&" + address.Query[1..] })
-            Assert.Equal(404, Status(await PhoneQuestions.HandleAsync(Request(query), 9876, _cfg, _cards)));
-        Assert.IsAssignableFrom<IValueHttpResult>(await PhoneQuestions.HandleAsync(Request(address.Query), 9876, restart, _cards));
+            Assert.Equal(404, Status(await Send(Request(query))));
+        Assert.IsAssignableFrom<IValueHttpResult>(await _questions.HandleAsync(Request(address.Query), 9876, restart, _cards));
         Assert.Empty(_cards.Snapshot());
     }
 
@@ -168,16 +194,55 @@ public sealed class PhoneQuestionTests : IDisposable
     }
 
     [Fact]
-    public async Task KeyRotationWhileReadingTheBodyPreventsTheCard()
+    public async Task BearerRequiresOneCredentialAndTheSameLocalChecks()
     {
         _cfg.Get().Claude.CodexQuestions = true;
-        var req = Request(Copy(_cfg).Query);
+        var address = Copy(_cfg);
+        var bearer = "Bearer " + address.Query[5..];
+        HttpRequest WithHeader(string header, string? query = null)
+        {
+            var req = Request(query);
+            req.Headers.Authorization = header;
+            return req;
+        }
+
+        Assert.IsAssignableFrom<IValueHttpResult>(await Send(WithHeader(bearer)));
+        var duplicate = WithHeader(bearer);
+        duplicate.Headers.Append("Authorization", bearer);
+        var remote = WithHeader(bearer);
+        remote.HttpContext.Connection.RemoteIpAddress = System.Net.IPAddress.Parse("192.0.2.1");
+        foreach (var req in new[] { duplicate, remote, WithHeader("Bearer wrong"), WithHeader("Basic " + address.Query[5..]),
+            WithHeader(bearer, address.Query), WithHeader("Bearer wrong", address.Query), WithHeader(bearer, "?key=") })
+            Assert.Equal(404, Status(await Send(req)));
+        var browser = WithHeader(bearer);
+        browser.Headers.Origin = "http://127.0.0.1:9876";
+        Assert.Equal(403, Status(await Send(browser)));
+        RotateKey();
+        Assert.Equal(404, Status(await Send(WithHeader(bearer))));
+    }
+
+    private HttpRequest AuthenticatedRequest(bool bearer)
+    {
+        var query = Copy(_cfg).Query;
+        if (!bearer) return Request(query);
+        var request = Request();
+        request.Headers.Authorization = "Bearer " + query[5..];
+        return request;
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task KeyRotationWhileReadingTheBodyPreventsTheCard(bool bearer)
+    {
+        _cfg.Get().Claude.CodexQuestions = true;
+        var req = AuthenticatedRequest(bearer);
         var pipe = new System.IO.Pipelines.Pipe();
         await using var body = pipe.Reader.AsStream();
         req.Body = body;
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         req.HttpContext.RequestAborted = timeout.Token;
-        var pending = PhoneQuestions.HandleAsync(req, 9876, _cfg, _cards);
+        var pending = Send(req);
         Assert.False(pending.IsCompleted);
         var current = RotateKey();
         await pipe.Writer.WriteAsync(CallBody(Choice));
@@ -185,16 +250,18 @@ public sealed class PhoneQuestionTests : IDisposable
 
         Assert.Equal(404, Status(await pending));
         Assert.Empty(_cards.Snapshot());
-        Assert.IsAssignableFrom<IValueHttpResult>(await PhoneQuestions.HandleAsync(Request(current.Query), 9876, _cfg, _cards));
+        Assert.IsAssignableFrom<IValueHttpResult>(await Send(Request(current.Query)));
     }
 
-    [Fact]
-    public async Task KeyRotationWhileTheCardIsOpenWithholdsTheAnswer()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task KeyRotationWhileTheCardIsOpenWithholdsTheAnswer(bool bearer)
     {
         _cfg.Get().Claude.CodexQuestions = true;
-        var req = Request(Copy(_cfg).Query);
+        var req = AuthenticatedRequest(bearer);
         req.Body = new MemoryStream(CallBody(Choice));
-        var pending = PhoneQuestions.HandleAsync(req, 9876, _cfg, _cards);
+        var pending = Send(req);
         var card = Assert.Single(_cards.Snapshot());
         RotateKey();
         Assert.True(_cards.Decide(card.Id, "answer", "Б"));
@@ -211,7 +278,7 @@ public sealed class PhoneQuestionTests : IDisposable
         _cfg.Get().Claude.CodexTypedAnswers = typed;
         var req = Request(Copy(_cfg).Query);
         req.Body = new MemoryStream(CallBody(typed ? Json("""{"question":"Name?"}""") : Choice));
-        var pending = PhoneQuestions.HandleAsync(req, 9876, _cfg, _cards);
+        var pending = Send(req);
         Assert.True(_cards.Decide(Assert.Single(_cards.Snapshot()).Id, "answer", answer));
         var response = JsonSerializer.SerializeToElement(Assert.IsAssignableFrom<IValueHttpResult>(await pending).Value);
         Assert.Equal("call-1", response.GetProperty("id").GetString());
@@ -241,7 +308,7 @@ public sealed class PhoneQuestionTests : IDisposable
     {
         var claude = _cfg.Get().Claude;
         claude.AnswerQuestions = claude.TypedAnswers = true;
-        var result = await PhoneQuestions.HandleAsync(Request(), 9876, _cfg, _cards);
+        var result = await Send(Request());
         Assert.Equal(404, Assert.IsAssignableFrom<IStatusCodeHttpResult>(result).StatusCode);
         Assert.False(claude.CodexTypedAnswers);
         claude.CodexQuestions = true;
@@ -315,18 +382,41 @@ public sealed class PhoneQuestionTests : IDisposable
     }
 
     [Fact]
+    public async Task SkippingPausesNewQuestionsWithoutExtendingThePauseOnRetry()
+    {
+        _cfg.Get().Claude.CodexQuestions = true;
+        var first = Ask(Choice);
+        _clock.Milliseconds += 15_000;
+        Assert.True(_cards.Decide(Assert.Single(_cards.Snapshot()).Id, "skip"));
+        Assert.Null(await first);
+        _clock.Milliseconds += 9_999;
+        var retry = Ask(Choice);
+        Assert.Empty(_cards.Snapshot());
+        Assert.Null(await retry);
+        _clock.Milliseconds++;
+        var next = Ask(Choice);
+        Assert.True(_cards.Decide(Assert.Single(_cards.Snapshot()).Id, "answer", "A"));
+        Assert.Equal("A", await next);
+    }
+
+    [Fact]
     public async Task NoImplicitAnswers()
     {
         _cfg.Get().Claude.CodexQuestions = true;
-        var t = Ask(Choice);
-        Assert.True(_cards.Decide(Assert.Single(_cards.Snapshot()).Id, "skip"));
-        Assert.Null(await t);
         Interlocked.Exchange(ref ApprovalStore.PhoneLastSeen, 0);
         Assert.Null(await Ask(Choice));
         Assert.Empty(_cards.Snapshot());
+        Interlocked.Exchange(ref ApprovalStore.PhoneLastSeen, long.MaxValue);
+        var t = Ask(Choice);
+        Assert.True(_cards.Decide(Assert.Single(_cards.Snapshot()).Id, "skip"));
+        Assert.Null(await t);
     }
 
     [Theory]
+    [InlineData("""{"question":"Which\u200B?","options":["A"]}""")]
+    [InlineData("""{"question":"Which?","topic":"One\u200E","options":["A"]}""")]
+    [InlineData("""{"question":"Which?","options":["A\u200F"]}""")]
+    [InlineData("""{"question":"Which?","options":["\u061CA"]}""")]
     [InlineData("""{"question":"Which?","options":[" A ","a"]}""")]
     [InlineData("""{"question":"Which?","options":["x"],"multiSelect":true}""")]
     [InlineData("""{"question":"Which?","question":"Other?","options":["x"]}""")]
@@ -339,8 +429,9 @@ public sealed class PhoneQuestionTests : IDisposable
     public async Task InvalidInputDoesNotCreateACard(string payload)
     {
         _cfg.Get().Claude.CodexQuestions = true;
-        Assert.Null(await Ask(Json(payload)));
+        var result = Ask(Json(payload));
         Assert.Empty(_cards.Snapshot());
+        Assert.Null(await result);
     }
 
     [Fact]
@@ -361,14 +452,14 @@ public sealed class PhoneQuestionTests : IDisposable
         {
             var req = Request(key);
             change(req);
-            Assert.Equal(404, Status(await PhoneQuestions.HandleAsync(req, 9876, _cfg, _cards)));
+            Assert.Equal(404, Status(await Send(req)));
         }
         var browser = Request(key);
         browser.Headers.Origin = "http://127.0.0.1:9876";
-        Assert.Equal(403, Status(await PhoneQuestions.HandleAsync(browser, 9876, _cfg, _cards)));
+        Assert.Equal(403, Status(await Send(browser)));
         browser.Headers.Remove("Origin");
         browser.Headers["Sec-Fetch-Site"] = "same-origin";
-        Assert.Equal(403, Status(await PhoneQuestions.HandleAsync(browser, 9876, _cfg, _cards)));
+        Assert.Equal(403, Status(await Send(browser)));
         Assert.Empty(_cards.Snapshot());
     }
 
@@ -391,7 +482,7 @@ public sealed class PhoneQuestionTests : IDisposable
         {
             jsonrpc = "2.0", id = 1, method = "tools/call", @params = new { name = "ask_on_phone", arguments = args }
         }));
-        var result = await PhoneQuestions.HandleAsync(req, 9876, _cfg, _cards);
+        var result = await Send(req);
         var reply = JsonSerializer.SerializeToElement(Assert.IsAssignableFrom<IValueHttpResult>(result).Value).GetProperty("result");
         Assert.True(reply.GetProperty("isError").GetBoolean());
         Assert.Contains("Please ask in the chat", reply.GetProperty("content")[0].GetProperty("text").GetString());

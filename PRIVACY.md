@@ -209,11 +209,12 @@ Last updated: 2026-11-26 (PhoneBox 0.9.30).
   installed the agent drops anything sent to that address unread.
 - **MCP questions (Windows)** are off by default. Copying the private address creates a random key
   beside the config and puts the address on the Windows clipboard, marked sensitive. Only give it to
-  trusted clients. Any local program with that address can submit a question and choices to the agent
-  over loopback and receive its own reply. A separate switch allows free text. The paired phone clears
-  the question when the card closes. It briefly shows the answer in a notification and clears the text
-  when it disappears. PhoneBox never logs or saves question or answer text. The client may keep the URL and
-  send answers to a model provider or save them in chat history.
+  trusted clients. A client can send the key in the URL or as a bearer token. A saved URL may show up
+  in client listings. Processes can inherit a token stored in an environment variable. Any local program
+  with the key can ask a question over loopback and receive its own reply. A separate switch allows free
+  text. The paired phone clears the question when the card closes and the answer after the confirmation
+  fades. PhoneBox never logs or saves question or answer text. The client may keep the URL and send
+  answers to a model provider or save them in chat history.
   No new external service is contacted by PhoneBox. Turn off MCP questions in Settings to stop requests.
 - **Answer Claude Code's questions** (off by default): with Settings › General › "Answer Claude Code's questions on
   the phone" on, a Claude Code question (the `AskUserQuestion` tool, through the permission hook) that has one question
