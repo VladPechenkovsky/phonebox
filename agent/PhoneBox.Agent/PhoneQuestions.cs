@@ -24,7 +24,9 @@ internal static class PhoneQuestions
         {
             if (create && !File.Exists(path))
             {
-                using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                using var stream = AppPaths.CreateNewPrivate(path);
+                // Some volumes ignore the requested ACL. Never write a key there.
+                if (OperatingSystem.IsWindows() && !stream.GetAccessControl().AreAccessRulesProtected) return null;
                 stream.Write(System.Text.Encoding.ASCII.GetBytes(ConfigStore.NewToken()));
             }
             if (new FileInfo(path) is not { Exists: true, Length: 43 }) return null;

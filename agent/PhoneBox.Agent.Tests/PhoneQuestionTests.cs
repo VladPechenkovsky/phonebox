@@ -1,3 +1,5 @@
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -89,6 +91,39 @@ public sealed class PhoneQuestionTests : IDisposable
         File.WriteAllText(path, "broken");
         Assert.Equal(500, TryCopy(Settings()));
         Assert.Equal("broken", File.ReadAllText(path));
+    }
+
+    [Fact]
+    public void NewKeyIsPrivateEvenInASharedConfigDirectory()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            var dir = new DirectoryInfo(_dir);
+            var acl = dir.GetAccessControl();
+            acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
+                FileSystemRights.Read, InheritanceFlags.ObjectInherit, PropagationFlags.InheritOnly, AccessControlType.Allow));
+            dir.SetAccessControl(acl);
+        }
+
+        _cfg.Get().Claude.CodexQuestions = true;
+        var address = Copy(_cfg);
+        var key = new FileInfo(Path.Combine(_dir, "codex-mcp.key"));
+        // A concurrent creator that also saw a missing key must not replace the first one.
+        Assert.Throws<IOException>(() => AppPaths.CreateNewPrivate(key.FullName).Dispose());
+        Assert.Equal(address, Copy(_cfg));
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(key.FullName));
+            return;
+        }
+
+        using var user = WindowsIdentity.GetCurrent();
+        var security = key.GetAccessControl();
+        Assert.True(security.AreAccessRulesProtected);
+        Assert.Equal(user.User, security.GetOwner(typeof(SecurityIdentifier)));
+        var rule = Assert.Single(security.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>());
+        Assert.Equal(user.User, rule.IdentityReference);
+        Assert.Equal(AccessControlType.Allow, rule.AccessControlType);
     }
 
     [Fact]

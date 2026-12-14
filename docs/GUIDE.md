@@ -901,15 +901,18 @@ MCP client ask one question on the paired phone. It works independently of the C
    url = "<paste the private address here>"
    ```
 
-3. Try “Use ask_on_phone to ask whether I prefer a grid or a list.” The **Local MCP** card is a
+3. If **Only when I am away from the PC** is on, turn it off and save before testing, or leave the
+   keyboard and mouse idle for a full minute before the tool runs. Otherwise the question stays in chat.
+   Try “Use ask_on_phone to ask whether I prefer a grid or a list.” The **Local MCP** card is a
    question only. Choose one of up to six answers or type a reply if enabled. Existing chat questions
    stay in chat. The tool cannot grant permissions. On skip, timeout (at most 50 seconds), another
    pending MCP question or no connected phone, the client is asked to continue in chat.
 
 Treat the URL like a password. The requesting client gets the reply and may save or forward it.
-Never enter secrets. To stop new requests, switch off MCP questions and save. To replace a leaked key,
-disable questions, remove `codex-mcp.key` beside your PhoneBox config, re-enable the setting and copy
-a new address. Update the client too. Linux and macOS agents do not expose these routes.
+Never enter secrets. To stop new requests, switch off MCP questions and save. If the key leaked,
+remove `codex-mcp.key` beside your PhoneBox config while questions are off. Turn MCP questions back
+on and **save** before clicking **Copy private MCP address**. Update the client with the new address.
+Linux and macOS agents do not expose these routes.
 
 When Claude Code asks for permission (run a command, edit a file, use an MCP tool…), the phone shows the request —
 project, tool and the command or file — with **Allow** and **Deny**. Turn it on in **Settings › General › Claude Code
