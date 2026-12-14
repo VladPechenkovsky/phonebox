@@ -224,6 +224,19 @@ public sealed class PhoneQuestionTests : IDisposable
     }
 
     [Fact]
+    public async Task ChoiceTrimsTheLabelButReturnsTheExactValue()
+    {
+        _cfg.Get().Claude.CodexQuestions = true;
+        var pending = Ask(Json("""{"question":"Which?","options":[" A ","B"]}"""));
+        var card = Assert.Single(_cards.Snapshot());
+        var option = card.Options![0];
+        Assert.Equal("A", option.Label);
+        Assert.False(_cards.Decide(card.Id, "answer", option.Label));
+        Assert.True(_cards.Decide(card.Id, "answer", option.Value));
+        Assert.Equal(" A ", await pending);
+    }
+
+    [Fact]
     public async Task ExistingPhonePromptsDoNotEnableMcpOrFreeText()
     {
         var claude = _cfg.Get().Claude;

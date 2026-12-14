@@ -182,10 +182,10 @@ internal static class PhoneQuestions
             if (list.ValueKind != JsonValueKind.Array || list.GetArrayLength() is < 1 or > 6) return null;
             foreach (var item in list.EnumerateArray())
             {
-                if (item.ValueKind != JsonValueKind.String || item.GetString() is not { } label || !Valid(label, 100)) return null;
-                label = label.Trim();
-                if (options.Any(o => o.Value.Equals(label, StringComparison.OrdinalIgnoreCase))) return null;
-                options.Add(new(label, label, null));
+                if (item.ValueKind != JsonValueKind.String || item.GetString() is not { } value || !Valid(value, 100)) return null;
+                var label = value.Trim();
+                if (options.Any(o => o.Label.Equals(label, StringComparison.OrdinalIgnoreCase))) return null;
+                options.Add(new(value, label, null));
             }
         }
         if ((!typed && options.Count == 0) || !Slot.Wait(0)) return null;
