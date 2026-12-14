@@ -42,15 +42,27 @@ internal sealed class PhoneQuestions(TimeProvider clock)
 
     // Store a separate installation key next to the private config. Never include it in settings JSON,
     // backups of the config, phone data or route names. Only an explicit setup action provisions a key.
-    private static string? Key(ConfigStore cfg, bool create)
+    private static FileStream? OpenKey(ConfigStore cfg, bool create = false)
     {
+        if (!cfg.Get().Claude.CodexQuestions) return null;
         var path = Path.Combine(Path.GetDirectoryName(cfg.Path)!, "codex-mcp.key");
         try
         {
             if (create && !File.Exists(path)) CreateKey(path);
-            if (new FileInfo(path) is not { Exists: true, Length: 43 }) return null;
-            var key = File.ReadAllText(path);
-            return key.Length == 43 && key.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_') ? key : null;
+            return File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    private static string? ReadKey(FileStream? file)
+    {
+        try
+        {
+            if (file is not { Length: 43 }) return null;
+            Span<byte> bytes = stackalloc byte[43];
+            file.ReadExactly(bytes);
+            var key = System.Text.Encoding.ASCII.GetString(bytes);
+            return key.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_') ? key : null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
     }
@@ -63,7 +75,9 @@ internal sealed class PhoneQuestions(TimeProvider clock)
     {
         if (!FromSettings(request, port) || cfg.Get().Claude is not { PhoneApprovals: true, CodexQuestions: true })
             return Results.NotFound();
-        if (Key(cfg, create: true) is not { } key) return Results.StatusCode(500);
+        string? key;
+        using (var file = OpenKey(cfg, create: true)) key = ReadKey(file);
+        if (key is null) return Results.StatusCode(500);
         try
         {
             // Windows' sensitive clipboard formats also keep this out of PhoneBox clipboard history.
@@ -113,9 +127,10 @@ internal sealed class PhoneQuestions(TimeProvider clock)
         var auth = request.Headers.Authorization;
         var query = request.Query["key"];
         if (auth.Count + query.Count != 1) return Results.NotFound();
-        bool Authorized() => cfg.Get().Claude.CodexQuestions && Key(cfg, create: false) is { } key
+        bool Authorized(FileStream? file) => ReadKey(file) is { } key
             && (auth.Count == 1 ? Lan.Matches(auth[0], key) : Lan.MatchesQuery(query[0], key));
-        if (!Authorized()) return Results.NotFound();
+        using (var file = OpenKey(cfg))
+            if (!Authorized(file)) return Results.NotFound();
         if (!request.HasJsonContentType()) return Results.StatusCode(415);
         if (request.ContentLength > MaxBodyBytes) return Results.StatusCode(413);
         var ct = ctx.RequestAborted;
@@ -125,10 +140,17 @@ internal sealed class PhoneQuestions(TimeProvider clock)
         try
         {
             using var doc = JsonDocument.Parse(body.AsMemory(0, read), new JsonDocumentOptions { MaxDepth = 12 });
-            // The key can change while waiting for the request body or the phone's answer.
-            if (!Authorized()) return Results.NotFound();
-            var result = await DispatchAsync(doc.RootElement, cfg, approvals, ct);
-            return Authorized() ? result : Results.NotFound();
+            Task<IResult> pending;
+            // FileShare.Read prevents Windows from replacing the validated key through publication.
+            // Dispatch publishes synchronously before its first wait. Release the file before awaiting the phone.
+            using (var file = OpenKey(cfg))
+            {
+                if (!Authorized(file)) return Results.NotFound();
+                pending = DispatchAsync(doc.RootElement, cfg, approvals, ct);
+            }
+            var result = await pending;
+            using var current = OpenKey(cfg);
+            return Authorized(current) ? result : Results.NotFound();
         }
         catch (JsonException) { return Error(null, -32700, "Parse error"); }
     }

@@ -256,17 +256,23 @@ public sealed class PhoneQuestionTests : IDisposable
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task KeyRotationWhileTheCardIsOpenWithholdsTheAnswer(bool bearer)
+    public async Task KeyIsProtectedThroughPublicationButCanRotateWhileWaitingForTheAnswer(bool bearer)
     {
         _cfg.Get().Claude.CodexQuestions = true;
         var req = AuthenticatedRequest(bearer);
         req.Body = new MemoryStream(CallBody(Choice));
+        // The event runs synchronously while the agent publishes the card.
+        Exception? duringPublish = null;
+        void TryDelete() => duringPublish = Record.Exception(() => File.Delete(Path.Combine(_dir, "codex-mcp.key")));
+        if (OperatingSystem.IsWindows()) _push.Emitted += TryDelete;
         var pending = Send(req);
+        _push.Emitted -= TryDelete;
         var card = Assert.Single(_cards.Snapshot());
         RotateKey();
         Assert.True(_cards.Decide(card.Id, "answer", "Б"));
         Assert.Equal(404, Status(await pending));
         Assert.Empty(_cards.Snapshot());
+        if (OperatingSystem.IsWindows()) Assert.IsType<IOException>(duringPublish);
     }
 
     [Theory]

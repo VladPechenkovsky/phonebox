@@ -927,7 +927,8 @@ MCP client ask one question on the paired phone. It works independently of the C
 
 Treat the key and the full copied address like passwords. The client gets the reply and may save or forward it.
 Never enter secrets. To stop new requests, switch off MCP questions and save. If the key leaked,
-remove `codex-mcp.key` beside your PhoneBox config while questions are off. Turn MCP questions back
+remove `codex-mcp.key` beside your PhoneBox config while questions are off. If Windows says the file
+is in use, keep questions off and retry the deletion. Once the file is gone, turn MCP questions back
 on and **save** before clicking **Copy private MCP address**. Update the client with the new address
 or reload the environment variable and start a new Codex session.
 PhoneBox needs no restart. It checks the key again before showing the question and before returning
