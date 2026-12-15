@@ -70,3 +70,38 @@ test('registration checks run on expansion and hide actions for a missing CLI, c
   expect(await page.evaluate(() => window.registrationCalls)).toEqual(
     Array(3).fill(['/api/codex/mcp/registration/status', 'POST']));
 });
+
+test('saving both opt-ins after a disabled install refreshes status without retrying the install', async ({ page }) => {
+  await page.goto('/panel/style.css');
+  await page.evaluate(() => localStorage.setItem('pb-demo-config', JSON.stringify({
+    display: { language: 'en' }, pages: [], claude: { phoneApprovals: true, codexQuestions: true },
+  })));
+  await page.goto('/settings/#general');
+  const state = page.locator('#codexMcpCliState');
+  const button = page.locator('#codexMcpBtn');
+  const questions = page.locator('[data-bind="claude.codexQuestions"]');
+  const save = page.locator('#save');
+  await page.locator('#codexMcpRegistration summary').click();
+  await expect(state).toHaveText('Not installed');
+  // Another Settings tab switched questions off while the agent was checking the entry.
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.fetch = (url, options) => {
+      if (url !== '/api/codex/mcp/registration' || options?.method !== 'POST') return original(url, options);
+      window.fetch = original;
+      return Promise.resolve(Response.json({ state: 'disabled' }));
+    };
+  });
+  await button.click();
+  await expect(state).toHaveText('Save your changes first');
+  await questions.uncheck();
+  await save.click();
+  await expect(save).toBeDisabled();
+  await questions.check();
+  await expect(state).toHaveText('Save your changes first');
+  await expect(button).toBeHidden();
+  await save.click();
+  await expect(state).toHaveText('Not installed');
+  await button.click();
+  await expect(button).toHaveText('Remove MCP');
+});

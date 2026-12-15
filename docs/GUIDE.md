@@ -959,7 +959,9 @@ MCP client ask one question on the paired phone. It works independently of the C
    CLI profile. Click **Install MCP**. PhoneBox creates the key beside its config if needed and
    runs `codex mcp add` with the settings port and `--bearer-token-env-var PHONEBOX_MCP_KEY`.
    Only the variable name goes into the profile. This keeps the key out of process arguments, the
-   URL and `codex mcp list`. If you use `CODEX_HOME`, start PhoneBox and Codex with the same value.
+   URL and `codex mcp list`. If you set `CODEX_HOME`, use the same **absolute path** for PhoneBox
+   and Codex. They can start in different working directories, so a relative path can select
+   different profiles.
 
    **Manual setup.** Click **Copy private MCP address** to create the key. The copied address
    includes the key. A trusted Streamable HTTP client can use it, but may show it in its server list.

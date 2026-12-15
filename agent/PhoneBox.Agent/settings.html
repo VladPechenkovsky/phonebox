@@ -6477,7 +6477,7 @@ function renderCodexMcp() {
     conflict: 's.codex.conflict', missing: 's.codex.missing', disabled: 's.js.saveFirst' };
   $('codexMcpCliState').textContent = t(!state ? 'w.loading' : labels[state] || 's.codex.failed');
 }
-// Only query the CLI when the user expands this section, never in the five-second status poll.
+// Check on expansion or after saving opt-ins that blocked installation, never in the five-second poll.
 async function codexMcp(method) {
   const btn = $('codexMcpBtn');
   if (btn.dataset.busy) return;
@@ -7979,6 +7979,9 @@ async function doSave() {
   if (!r.ok) { toast(j.error || t('s.couldNotSave'), true); return false; }
   picsBefore.clear(); // only a save keeps the new pictures: Phone mic's Set up reads the settings again too
   await load({ keepView: true }); // the settings were just read again: the same field stays under the pointer
+  // Another tab may have disabled an opt-in during installation. Refresh status only, never retry the write.
+  if ($('codexMcpRegistration').open && $('codexMcpBtn').dataset.state === 'disabled'
+      && cfg.claude?.phoneApprovals && cfg.claude?.codexQuestions) codexMcp('status');
   toast(t('s.savedToast'));
   return true;
 }
